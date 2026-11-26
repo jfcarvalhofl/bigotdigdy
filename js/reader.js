@@ -6,6 +6,7 @@ const SVGNS = 'http://www.w3.org/2000/svg';
 const FREE_W = 11;      // espessura do marca-texto livre (pontos PDF)
 const PEN_W = 1.5;      // espessura da caneta (pontos PDF)
 const HOLD_MS = 550;    // segurar parado no fim do traço → endireita
+const SELECT_HOLD_MS = 500; // caneta: segurar parado sobre a escrita → seleciona
 export const ERASER_MODES = [{ id: 'all', label: 'Apaga tudo' }, { id: 'ink', label: 'Só caneta' }, { id: 'hl', label: 'Só grifo e marca-texto' }];
 export const ERASERS = [{ id: 's', d: 14, label: 'Borracha pequena' }, { id: 'm', d: 30, label: 'Borracha média' }, { id: 'l', d: 60, label: 'Borracha grande' }];
 
@@ -421,6 +422,22 @@ function onDown(e) {
   if (snap && !noTextWarned.has(p.n)) { noTextWarned.add(p.n); toast(p.hasText == null ? 'Página ainda carregando o texto: grifo em linha reta.' : 'Página sem texto reconhecido (escaneada): o grifo sai em linha reta.', 2600); }
   act = { tool: type, p, points: [pt], line, color, width, straight: false, hold: 0, tap: [e.clientX, e.clientY], snap };
   if (type === 'free' && !snap) armHold();
+  if (type === 'ink') armSelectHold();
+}
+
+// caneta: toque rápido = ponto (pingo do i, ponto final); segurar parado sobre
+// uma escrita = seleciona a escrita
+function armSelectHold() {
+  const a = act;
+  a.selHold = setTimeout(() => {
+    if (act !== a || a.tool !== 'ink') return;
+    const o = a.points[0];
+    if (a.points.some(q => Math.hypot(q[0] - o[0], q[1] - o[1]) > 2.5)) return;
+    if (!hitAnnot(a.p, o[0], o[1])) return;
+    a.line.remove();
+    act = null;
+    trySelect(a.p, a.tap);
+  }, SELECT_HOLD_MS);
 }
 
 function armHold() {
@@ -454,7 +471,8 @@ function onMove(e) {
     return;
   }
   if (act.tool === 'text') {
-    const end = caretAt(act.p, e.clientX, e.clientY);
+    const end = caretAt(act.p, e.clientX, e.clientY, (act.end || act.start)?.line);
+    if (!end) return;
     act.end = end;
     const rects = rangeRects(act.p, act.start, end);
     act.preview.innerHTML = '';
@@ -476,7 +494,7 @@ function onMove(e) {
   }
   if (act.snap) {
     const a0 = act.points[0], z = act.points[act.points.length - 1];
-    const rr = imageRects(act.p, a0, z);
+    const rr = imageRects(act.p, a0, z, act.imgRects?.endBand);
     act.imgRects = rr;
     if (rr) {
       act.line.setAttribute('points', '');
@@ -494,7 +512,7 @@ async function onUp(e) {
   if (e.pointerType === 'pen') lastPenTime = Date.now();
   if (!act) return;
   const a = act; act = null;
-  clearTimeout(a.hold);
+  clearTimeout(a.hold); clearTimeout(a.selHold);
   if (a.tool === 'eraser') { await commitErase(a); if (a.temp) eraserCursor(null); else if (e.pointerType === 'mouse') eraserCursor(e); return; }
   if (a.tool === 'handle' || a.tool === 'move') {
     const items = selItems();
@@ -531,7 +549,8 @@ async function onUp(e) {
   let pts = a.points;
   let len = 0;
   for (let i = 1; i < pts.length; i++) len += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
-  if (len < 3 && trySelect(a.p, a.tap)) return;
+  // com a caneta o toque curto vira ponto; nas outras ferramentas, seleciona
+  if (len < 3 && a.tool !== 'ink' && trySelect(a.p, a.tap)) return;
   if (a.snap && len >= 3 && a.imgRects) {
     const rr = a.imgRects;
     await addAnnot({ type: 'text', page: a.p.n, color: a.color, doubt: R.doubt, rects: rr, text: '', imageSnap: true, top: Math.min(...rr.map(r => r[1])) });
@@ -556,6 +575,7 @@ async function onUp(e) {
 function onCancel(e) {
   if (e?.pointerType === 'touch') { touchUp(e); return; }
   if (!act) return;
+  clearTimeout(act.selHold);
   if (act.tool === 'eraser') { const a = act; act = null; commitErase(a); return; }
   // traço interrompido pelo sistema: salva o que já foi desenhado em vez de perder
   if (['free', 'ink', 'text', 'handle', 'move', 'lasso'].includes(act.tool)) { onUp({ pointerType: 'pen' }); return; }
@@ -607,15 +627,20 @@ function bandCols(I, b) {
   b.cols = cols; b.L = L; b.R = Rr;
   return cols;
 }
-function bandAt(I, yu) {
+// linha pelo centro mais próximo; a linha atual (prev) tem preferência, para o
+// grifo não pular para a linha de baixo quando a S Pen desce um pouco
+function bandAt(I, yu, prev) {
   const y = yu * I.k;
   let best = null, bd = Infinity;
   for (const b of I.bands) {
-    const pad = (b.y1 - b.y0) * 0.35;
-    const d = y < b.y0 - pad ? b.y0 - pad - y : y > b.y1 + pad ? y - b.y1 - pad : 0;
+    const hb = b.y1 - b.y0 + 1;
+    let d = Math.abs(y - (b.y0 + b.y1 + 1) / 2) / hb;
+    if (b === prev) d -= 0.45;
     if (d < bd) { bd = d; best = b; }
   }
-  return bd <= 14 * I.k ? best : null;
+  if (!best) return null;
+  const edge = y < best.y0 ? best.y0 - y : y > best.y1 ? y - best.y1 : 0;
+  return edge <= 14 * I.k ? best : null;
 }
 // borda da palavra: anda até achar um espaço maior que o vão entre letras
 function wordEdge(I, b, xu, dir) {
@@ -634,10 +659,11 @@ function wordEdge(I, b, xu, dir) {
   }
   return edge / I.k;
 }
-function imageRects(p, a, z) {
+function imageRects(p, a, z, prevEnd) {
   const I = inkInfo(p); if (!I || !I.bands.length) return null;
-  let b1 = bandAt(I, a[1]), b2 = bandAt(I, z[1]);
+  let b1 = bandAt(I, a[1]), b2 = bandAt(I, z[1], prevEnd);
   if (!b1 || !b2) return null;
+  const endBand = b2;
   let s = a, e = z;
   if (b2.y0 < b1.y0 || (b1 === b2 && z[0] < a[0])) { [b1, b2] = [b2, b1]; [s, e] = [e, s]; }
   const i1 = I.bands.indexOf(b1), i2 = I.bands.indexOf(b2);
@@ -649,7 +675,9 @@ function imageRects(p, a, z) {
     if (x1 - x0 < 1) continue;
     out.push([x0 - 0.8, b.y0 / I.k - pad, x1 + 0.8, (b.y1 + 1) / I.k + pad].map(v => Math.round(v * 10) / 10));
   }
-  return out.length ? out : null;
+  if (!out.length) return null;
+  out.endBand = endBand;
+  return out;
 }
 // grifo de texto: ajusta a altura de cada linha às letras de verdade
 function refineRects(p, rects) {
@@ -672,26 +700,73 @@ function caretRaw(x, y) {
   const r = document.caretRangeFromPoint?.(x, y);
   return r ? { node: r.startContainer, offset: r.startOffset } : null;
 }
-function caretAt(p, x, y) {
-  const c = caretRaw(x, y);
-  if (c && c.node.nodeType === 3 && p.textDiv.contains(c.node)) return c;
-  // fora de um trecho de texto: procura o trecho mais próximo na mesma linha
-  let best = null, bd = Infinity;
+// Linhas de texto da página (em unidades da página), montadas a partir dos trechos da
+// camada de texto. A altura de cada linha vem das letras de verdade (imagem), não da
+// caixa do trecho, que costuma invadir a linha de baixo.
+function textLines(p) {
+  if (p._lines && p._lines.div === p.textDiv && p._lines.scale === R.scale && p._lines.n === p.textDiv.childElementCount) return p._lines.lines;
+  const pr = p.el.getBoundingClientRect();
+  const items = [];
   for (const s of p.textDiv.querySelectorAll('span')) {
-    if (!s.firstChild || s.firstChild.nodeType !== 3 || !s.textContent.trim()) continue;
+    const tn = s.firstChild;
+    if (!tn || tn.nodeType !== 3 || !s.textContent.trim()) continue;
     const r = s.getBoundingClientRect();
-    const dy = y < r.top ? r.top - y : y > r.bottom ? y - r.bottom : 0;
-    const dx = x < r.left ? r.left - x : x > r.right ? x - r.right : 0;
-    const d = dy * 4 + dx;
-    if (d < bd) { bd = d; best = { s, r }; }
+    if (r.width < 0.5 || r.height < 0.5) continue;
+    items.push({ s, tn, x0: (r.left - pr.left) / R.scale, x1: (r.right - pr.left) / R.scale, y0: (r.top - pr.top) / R.scale, y1: (r.bottom - pr.top) / R.scale });
   }
-  if (!best) return null;
-  const tn = best.s.firstChild;
-  if (x <= best.r.left) return { node: tn, offset: 0 };
-  if (x >= best.r.right) return { node: tn, offset: tn.length };
-  const c2 = caretRaw(x, (best.r.top + best.r.bottom) / 2);
-  if (c2 && c2.node === tn) return c2;
-  return { node: tn, offset: x - best.r.left < best.r.right - x ? 0 : tn.length };
+  // ajusta a faixa vertical de cada trecho às letras detectadas na imagem
+  const I = inkInfo(p);
+  for (const it of items) {
+    it.cy = (it.y0 + it.y1) / 2;
+    if (!I || !I.bands.length) continue;
+    const a = it.y0 * I.k, b = it.y1 * I.k;
+    let best = null, bo = 0;
+    for (const bd of I.bands) { const o = Math.min(b, bd.y1 + 1) - Math.max(a, bd.y0); if (o > bo) { bo = o; best = bd; } }
+    if (best && bo >= 0.35 * (b - a)) { it.y0 = best.y0 / I.k; it.y1 = (best.y1 + 1) / I.k; it.cy = (it.y0 + it.y1) / 2; }
+  }
+  items.sort((u, v) => u.cy - v.cy);
+  const lines = [];
+  for (const it of items) {
+    const h = it.y1 - it.y0;
+    const L = lines.find(l => Math.abs(l.cy - it.cy) < 0.45 * Math.min(h, l.y1 - l.y0));
+    if (L) { L.items.push(it); L.y0 = Math.min(L.y0, it.y0); L.y1 = Math.max(L.y1, it.y1); }
+    else lines.push({ y0: it.y0, y1: it.y1, cy: it.cy, items: [it] });
+  }
+  for (const l of lines) { l.items.sort((u, v) => u.x0 - v.x0); l.cy = (l.y0 + l.y1) / 2; }
+  p._lines = { div: p.textDiv, scale: R.scale, n: p.textDiv.childElementCount, lines };
+  return lines;
+}
+// escolhe a linha pelo centro mais próximo; a linha atual tem preferência
+// (histerese), para o traço não "cair" na linha de baixo se a S Pen descer um pouco
+function lineAt(lines, ux, uy, prev) {
+  let best = null, bd = Infinity;
+  for (const l of lines) {
+    if (ux < l.items[0].x0 - 60 || ux > l.items[l.items.length - 1].x1 + 60) continue; // outra coluna
+    const h = l.y1 - l.y0;
+    let d = Math.abs(uy - l.cy) / h;
+    if (l === prev) d -= 0.45;
+    if (d < bd) { bd = d; best = l; }
+  }
+  return best;
+}
+function caretAt(p, x, y, prevLine) {
+  const lines = textLines(p);
+  if (!lines.length) return null;
+  const pr = p.el.getBoundingClientRect();
+  const ux = (x - pr.left) / R.scale, uy = (y - pr.top) / R.scale;
+  const line = lineAt(lines, ux, uy, prevLine) || lineAt(lines, ux, uy, null) || lines.reduce((b, l) => Math.abs(uy - l.cy) < Math.abs(uy - b.cy) ? l : b);
+  // trecho da linha sob a S Pen, ou o mais próximo na horizontal
+  let it = line.items.find(q => ux >= q.x0 && ux <= q.x1);
+  if (!it) it = line.items.reduce((b, q) => Math.min(Math.abs(ux - q.x0), Math.abs(ux - q.x1)) < Math.min(Math.abs(ux - b.x0), Math.abs(ux - b.x1)) ? q : b);
+  const tn = it.tn;
+  const res = o => ({ node: tn, offset: o, line });
+  if (ux <= it.x0) return res(0);
+  if (ux >= it.x1) return res(tn.length);
+  // posição exata da letra, medida no meio da caixa do próprio trecho
+  const r = it.s.getBoundingClientRect();
+  const c = caretRaw(x, (r.top + r.bottom) / 2);
+  if (c && c.node === tn) return res(c.offset);
+  return res(ux - it.x0 < it.x1 - ux ? 0 : tn.length);
 }
 function makeRange(a, b) {
   if (!a || !b) return null;
@@ -864,8 +939,9 @@ function dragHandle(a, pt, e) {
   if (it.type === 'text' && it.imageSnap) {
     const f = old.rects[0], l = old.rects[old.rects.length - 1];
     const fixed = a.which === 'start' ? [l[2] - 1, (l[1] + l[3]) / 2] : [f[0] + 1, (f[1] + f[3]) / 2];
-    const rr = imageRects(a.p, fixed, [pt[0], pt[1] - 10]);
+    const rr = imageRects(a.p, fixed, [pt[0], pt[1] - 10], a.lastBand);
     if (!rr) return;
+    a.lastBand = rr.endBand;
     it.rects = rr; it.top = Math.min(...rr.map(r => r[1]));
   } else if (it.type === 'text') {
     const pr = a.p.el.getBoundingClientRect();
@@ -874,7 +950,9 @@ function dragHandle(a, pt, e) {
     const fx = pr.left + fixed[0] * R.scale, fy = pr.top + fixed[1] * R.scale;
     // a alça fica abaixo da linha: mira o meio da linha acima do dedo/caneta
     const mx = e.clientX, my = e.clientY - 10 * R.scale;
-    const c1 = caretAt(a.p, fx, fy), c2 = caretAt(a.p, mx, my);
+    const c1 = caretAt(a.p, fx, fy), c2 = caretAt(a.p, mx, my, a.lastLine);
+    if (!c1 || !c2) return;
+    a.lastLine = c2.line;
     const rects = rangeRects(a.p, c1, c2);
     if (!rects.length) return;
     const fit = refineRects(a.p, rects);
