@@ -1,4 +1,4 @@
-export const APP_VERSION = '1.5.2';
+export const APP_VERSION = '1.5.3';
 export const HL = [
   { id: 'yellow', hex: '#FFEF2E', label: 'Marcação', nome: 'amarelo', significado: 'marcação' },
   { id: 'orange', hex: '#FFAE3D', label: 'Mais importante', nome: 'laranja', significado: 'mais importante' },

@@ -261,6 +261,19 @@ export function setTool(t) { R.tool = t; clearSelection(); eraserCursor(null); r
 
 /* ===================== entrada (S Pen / mouse) ===================== */
 let act = null;   // ação em curso
+// S Pen que perde o contato por um instante no meio do grifo: o Android encerra
+// o traço e começa outro. Se a caneta volta logo, perto de onde parou e na
+// mesma cor, o grifo anterior continua em vez de virar um pedaço separado.
+const CONT_MS = 450, CONT_PX = 45;
+let lastHlStroke = null;   // { id, kind, page, color, start?, a0?, end:[x,y], time }
+function contFor(p, kind, color, e) {
+  const c = lastHlStroke;
+  if (!c || c.kind !== kind || c.page !== p.n || c.color !== color) return null;
+  if (Date.now() - c.time > CONT_MS) return null;
+  if (!c.end || Math.hypot(e.clientX - c.end[0], e.clientY - c.end[1]) > CONT_PX) return null;
+  const an = R.annots.find(q => q.id === c.id);
+  return an ? { ...c, annot: an } : null;
+}
 const noTextWarned = new Set();
 let lastHL = 'text';
 const pinch = { on: false };
@@ -405,8 +418,9 @@ function onDown(e) {
   if (tool === 'bookmark') { toggleBookmark(p.n); return; }
   if (tool === 'end') { placeEndMarker(p.n, pt[1]); return; }
   if (tool === 'text' && p.textDiv && p.hasText) {
-    const start = caretAt(p, e.clientX, e.clientY);
-    act = { tool: 'text', p, start, preview: svgEl('g', {}), tap: [e.clientX, e.clientY] };
+    const cont = contFor(p, 'text', R.color, e);
+    const start = cont ? cont.start : caretAt(p, e.clientX, e.clientY);
+    act = { tool: 'text', p, start, preview: svgEl('g', {}), tap: [e.clientX, e.clientY], last: [e.clientX, e.clientY], cont };
     p.hl.append(act.preview);
     return;
   }
@@ -420,7 +434,12 @@ function onDown(e) {
   (type === 'ink' ? p.svg : p.hl).append(line);
   const snap = tool === 'text';   // ferramenta de grifo numa página sem texto reconhecido
   if (snap && !noTextWarned.has(p.n)) { noTextWarned.add(p.n); toast(p.hasText == null ? 'Página ainda carregando o texto: grifo em linha reta.' : 'Página sem texto reconhecido (escaneada): o grifo sai em linha reta.', 2600); }
-  act = { tool: type, p, points: [pt], line, color, width, straight: false, hold: 0, tap: [e.clientX, e.clientY], snap };
+  act = { tool: type, p, points: [pt], line, color, width, straight: false, hold: 0, tap: [e.clientX, e.clientY], last: [e.clientX, e.clientY], snap, newFrom: 0 };
+  if (type === 'free') {
+    const cont = contFor(p, snap ? 'snap' : 'free', color, e);
+    if (cont && snap) { act.cont = cont; act.points = [cont.a0, pt]; act.newFrom = 1; }
+    else if (cont && cont.annot.type === 'free') { act.cont = cont; act.points = [...cont.annot.points, pt]; act.newFrom = act.points.length - 1; }
+  }
   if (type === 'free' && !snap) armHold();
   if (type === 'ink') armSelectHold();
 }
@@ -456,6 +475,7 @@ function onMove(e) {
   if (e.pointerType === 'touch') { touchMove(e); return; }
   if (e.pointerType === 'pen' && e.buttons) lastPenTime = Date.now();
   if (!act) { if (R.tool === 'eraser') eraserCursor(e); return; }
+  act.last = [e.clientX, e.clientY];
   if (act.tool === 'handle') { dragHandle(act, toUnits(act.p, e.clientX, e.clientY), e); return; }
   if (act.tool === 'move') { dragMove(act, toUnits(act.p, e.clientX, e.clientY)); return; }
   if (act.tool === 'lasso') {
@@ -537,23 +557,27 @@ async function onUp(e) {
   if (a.tool === 'text') {
     a.preview.remove();
     const rects = a.rects || [];
-    if (!rects.length || !a.end) { trySelect(a.p, a.tap); return; }
+    if (!rects.length || !a.end) { if (a.cont) lastHlStroke.time = Date.now(); else trySelect(a.p, a.tap); return; }
     const text = rangeText(a.start, a.end);
     if (!text.trim()) return;
     const fit = refineRects(a.p, rects);
-    await addAnnot({ type: 'text', page: a.p.n, color: R.color, doubt: R.doubt, rects: fit, text, top: Math.min(...fit.map(r => r[1])) });
+    const id = await saveHl(a, { type: 'text', page: a.p.n, color: R.color, doubt: R.doubt, rects: fit, text, top: Math.min(...fit.map(r => r[1])) });
+    lastHlStroke = { id, kind: 'text', page: a.p.n, color: R.color, start: a.start, end: a.last, time: Date.now() };
     return;
   }
   a.line.remove();
   a.preview?.remove();
   let pts = a.points;
   let len = 0;
-  for (let i = 1; i < pts.length; i++) len += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+  // na continuação, conta só o trecho novo (o salto até o ponto de retomada não vale)
+  for (let i = Math.max(1, a.newFrom + 1); i < pts.length; i++) len += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+  if (a.cont && len < 3) { lastHlStroke.time = Date.now(); return; }
   // com a caneta o toque curto vira ponto; nas outras ferramentas, seleciona
   if (len < 3 && a.tool !== 'ink' && trySelect(a.p, a.tap)) return;
+  const remember = id => { if (a.tool === 'free') lastHlStroke = { id, kind: a.snap ? 'snap' : 'free', page: a.p.n, color: a.color, a0: a.points[0], end: a.last, time: Date.now() }; };
   if (a.snap && len >= 3 && a.imgRects) {
     const rr = a.imgRects;
-    await addAnnot({ type: 'text', page: a.p.n, color: a.color, doubt: R.doubt, rects: rr, text: '', imageSnap: true, top: Math.min(...rr.map(r => r[1])) });
+    remember(await saveHl(a, { type: 'text', page: a.p.n, color: a.color, doubt: R.doubt, rects: rr, text: '', imageSnap: true, top: Math.min(...rr.map(r => r[1])) }));
     return;
   }
   if (a.snap && len >= 3) {
@@ -570,7 +594,25 @@ async function onUp(e) {
   }
   pts = pts.map(q => [Math.round(q[0] * 10) / 10, Math.round(q[1] * 10) / 10]);
   const ys = pts.map(q => q[1]);
-  await addAnnot({ type: a.tool, page: a.p.n, color: a.color, doubt: a.tool === 'free' ? R.doubt : false, points: pts, width: a.width, top: Math.min(...ys) - a.width / 2 });
+  const fields = { type: a.tool, page: a.p.n, color: a.color, doubt: a.tool === 'free' ? R.doubt : false, points: pts, width: a.width, top: Math.min(...ys) - a.width / 2 };
+  if (a.tool === 'free') remember(await saveHl(a, fields)); else await addAnnot(fields);
+}
+// grava o grifo: continua o anterior (mesmo objeto) ou cria um novo
+async function saveHl(a, fields) {
+  const old = a.cont && R.annots.find(q => q.id === a.cont.id);
+  if (old && old.type === fields.type) {
+    for (const k of ['rects', 'points', 'text', 'imageSnap']) if (!(k in fields)) delete old[k];
+    Object.assign(old, fields);
+    await db.put('annots', old);
+    drawOverlay(a.p); updatePanel();
+    return old.id;
+  }
+  if (old) {
+    R.annots = R.annots.filter(q => q !== old);
+    await db.del('annots', old.id);
+    R.undo = R.undo.filter(u => !(u.kind === 'add' && u.id === old.id));
+  }
+  return (await addAnnot(fields)).id;
 }
 function onCancel(e) {
   if (e?.pointerType === 'touch') { touchUp(e); return; }
@@ -844,9 +886,36 @@ function trySelect(p, tap) {
   if (a.type === 'ink') {
     const g = groupInk(R.annots.filter(q => q.type === 'ink' && q.page === p.n)).find(gr => gr.some(q => q.id === a.id));
     if (g) ids = g.map(q => q.id);
-  }
+  } else ids = hlGroup(p, a).map(q => q.id);
   showSelection(ids, p);
   return true;
+}
+// grifo e marca-texto: pedaços da mesma cor que se tocam são selecionados juntos,
+// porque na tela parecem um grifo só
+function hlBoxes(a) {
+  if (a.type === 'text') return a.rects;
+  const w = a.width / 2;
+  return densify(a.points, Math.max(2, w)).map(q => [q[0] - w, q[1] - w, q[0] + w, q[1] + w]);
+}
+function hlGroup(p, a) {
+  const tol = 1.5, GAP_X = 12;
+  const pool = R.annots.filter(q => q.page === p.n && q.type !== 'ink' && q.color === a.color).map(q => ({ q, bx: hlBoxes(q), bb: annotBBox(q) }));
+  const touch = (m, n) => {
+    if (m.bb[0] > n.bb[2] + GAP_X || n.bb[0] > m.bb[2] + GAP_X || m.bb[1] > n.bb[3] + tol || n.bb[1] > m.bb[3] + tol) return false;
+    // na mesma linha aceita um vão curto (a caneta anda um pouco enquanto está no ar)
+    return m.bx.some(r => n.bx.some(t => {
+      const vo = Math.min(r[3], t[3]) - Math.max(r[1], t[1]);
+      const gx = vo > 0.5 * Math.min(r[3] - r[1], t[3] - t[1]) ? GAP_X : tol;
+      return r[0] <= t[2] + gx && t[0] <= r[2] + gx && r[1] <= t[3] + tol && t[1] <= r[3] + tol;
+    }));
+  };
+  const seed = pool.find(m => m.q.id === a.id);
+  if (!seed) return [a];
+  const group = [seed], rest = pool.filter(m => m !== seed);
+  for (let i = 0; i < group.length; i++) {
+    for (let j = rest.length - 1; j >= 0; j--) if (touch(group[i], rest[j])) group.push(...rest.splice(j, 1));
+  }
+  return group.map(m => m.q);
 }
 export function clearSelection() {
   sel = null;
@@ -1129,6 +1198,7 @@ async function addAnnot(a) {
   R.undo.push({ kind: 'add', id: full.id });
   drawOverlay(R.pages[full.page - 1]);
   updatePanel();
+  return full;
 }
 export async function deleteAnnot(id, record = true) {
   const a = R.annots.find(x => x.id === id); if (!a) return;
