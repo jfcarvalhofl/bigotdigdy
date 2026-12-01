@@ -61,7 +61,7 @@ function gs(ctx, alpha, multiply) {
   return ctx.obj({ Type: 'ExtGState', CA: alpha, ca: alpha, ...(multiply ? { BM: 'Multiply' } : {}) });
 }
 
-function highlightAnnot(ctx, a, P) {
+export function highlightAnnot(ctx, a, P) {
   const c = hlById(a.color);
   const rgb = hexToRgb01(c.hex);
   const quads = [], all = [];
@@ -83,7 +83,7 @@ function highlightAnnot(ctx, a, P) {
   return ctx.register(dict);
 }
 
-function inkAnnot(ctx, a, P) {
+export function inkAnnot(ctx, a, P) {
   const free = a.type === 'free';
   const hex = free ? hlById(a.color).hex : penById(a.color).hex;
   const rgb = hexToRgb01(hex);

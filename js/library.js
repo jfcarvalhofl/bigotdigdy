@@ -146,6 +146,7 @@ function renderQueue(pkgs) {
       h('div', { class: 'qitem-top' },
         h('span', { class: 'qitem-title' }, `${p.docName} · p. ${p.start} → ${p.end}`),
         h('span', { class: 'pill ' + (p.status === 'fila' ? 'wait' : 'ok') }, p.status === 'fila' ? 'Na fila' : 'Enviado')),
+      p.fileName ? h('div', { class: 'qitem-meta', style: 'font-weight:600;word-break:break-all' }, p.fileName) : null,
       h('div', { class: 'qitem-meta' }, `${fmtDate(p.createdAt)} · ${p.pagesCount} pág.${p.imgPages ? ' (' + p.imgPages + ' escaneadas)' : ''} · ${p.marksCount} marcações · ${fmtSize(p.size)}`),
       h('div', { class: 'qitem-actions' },
         h('button', { type: 'button', onclick: async () => { await exportPackages([p]); renderLibrary(); } }, p.status === 'fila' ? 'Exportar' : 'Exportar de novo'),

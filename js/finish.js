@@ -1,11 +1,10 @@
 import { db, uid } from './db.js';
 import { pdfjsLib } from './pdf.js';
 import { R, sessionStart, sessionEnd, setTool, addPageEndMarker, drawMarkers, updatePanel, persistDoc, annotBBox, groupInk } from './reader.js';
-import { hlById, penById, $, h, toast, busy, fmtDate, fmtSize, slug, pad, shareFiles, posKey } from './common.js';
-import { zipSync, strToU8 } from '../vendor/fflate.js';
+import { APP_VERSION, HL, PENS, hlById, penById, hexToRgb01, $, h, toast, busy, fmtDate, fmtSize, slug, pad, shareFiles, posKey } from './common.js';
+import { highlightAnnot, inkAnnot } from './pdfexport.js';
 import { PDFDocument, StandardFonts, rgb } from '../vendor/pdf-lib.esm.min.js';
 
-const APP_VERSION = 1;
 
 /* ===================== diálogo ===================== */
 export async function openFinish() {
@@ -52,7 +51,7 @@ export async function openFinish() {
       busy(true, 'Montando o pacote…');
       const pkg = await buildPackage(s, e, marks);
       busy(false);
-      if (v === 'export') await exportPackages([pkg]);
+      if (v === 'export') await offerSend(pkg);
       else toast('Pacote salvo na fila (' + fmtSize(pkg.size) + ').');
     } catch (err) {
       busy(false); console.error(err); toast('Erro ao montar o pacote: ' + err.message, 5000);
@@ -77,8 +76,9 @@ async function estimate(s, e, marks) {
     p.hasText ? t++ : img++;
   }
   const crops = groupInk(marks.filter(a => a.type === 'ink')).length + marks.filter(a => a.type === 'free').length;
-  const bytes = t * 4500 + img * 150000 + crops * 35000 + 6000;
-  return 'Pacote ≈ ' + fmtSize(bytes) + ' · ' + t + ' pág. com texto, ' + img + ' pág. escaneadas, ' + crops + ' recortes';
+  const perPage = R.doc.size && R.doc.pages ? R.doc.size / R.doc.pages : 120000;
+  const bytes = (t + img) * perPage + crops * 35000 + 20000;
+  return 'PDF único ≈ ' + fmtSize(bytes) + ' · ' + (t + img) + ' páginas do original (' + img + ' escaneadas) + índice com ' + crops + ' recortes';
 }
 
 /* ===================== render auxiliar ===================== */
@@ -167,7 +167,7 @@ async function textItems(n) {
   return tc.items.filter(i => 'str' in i).map(i => {
     const t = pdfjsLib.Util.transform(vp.transform, i.transform);
     const fh = Math.hypot(t[2], t[3]) || 10;
-    return { str: i.str, eol: i.hasEOL, x: t[4], y: t[5], top: t[5] - fh, h: fh };
+    return { str: i.str, eol: i.hasEOL, x: t[4], y: t[5], top: t[5] - fh, h: fh, w: Math.abs(i.width) };
   });
 }
 function joinItems(items) {
@@ -182,99 +182,95 @@ function joinItems(items) {
 }
 
 /* ===================== pacote ===================== */
+// v1.6: o pacote é UM PDF legível, sem zip escondido:
+//   1. capa (documento, trecho, legenda, contagens)
+//   2. índice das marcações (trecho exato / texto sob o marca-texto / recorte)
+//   3. as páginas ORIGINAIS do trecho, com texto selecionável e as marcações gravadas
+//      como anotações padrão; faixa cinza fora do trecho e linhas de início/fim
+//   + sessao.json anexado (dados para o processamento)
+
+// Palavras que ficam sob um traço livre (marca-texto) em página com texto
+function wordsUnder(items, b) {
+  const lines = [];
+  for (const it of items) {
+    if (!it.str || !it.w) continue;
+    const cy = it.top + it.h / 2;
+    if (cy < b[1] - 2 || cy > b[3] + 2) continue;
+    const x0 = Math.max(b[0], it.x), x1 = Math.min(b[2], it.x + it.w);
+    if (x1 - x0 < 2) continue;
+    const L = it.str.length;
+    let i0 = Math.floor(((x0 - it.x) / it.w) * L), i1 = Math.ceil(((x1 - it.x) / it.w) * L);
+    while (i0 > 0 && /\S/.test(it.str[i0 - 1])) i0--;
+    while (i1 < L && /\S/.test(it.str[i1])) i1++;
+    const s = it.str.slice(i0, i1).trim();
+    if (s) lines.push({ y: it.y, x: it.x, s });
+  }
+  lines.sort((p, q) => (Math.abs(p.y - q.y) > 3 ? p.y - q.y : p.x - q.x));
+  return lines.map(l => l.s).join(' ').replace(/\s+/g, ' ').trim();
+}
+
 async function buildPackage(s, e, marks) {
   pageCanvasCache.clear();
-  const files = {};
   const doc = R.doc;
+  const textCache = new Map();
+  const getItems = async n => { if (!textCache.has(n)) textCache.set(n, await textItems(n)); return textCache.get(n); };
+  const pageAnnots = n => R.annots.filter(a => a.page === n);
+
+  const paginas = [];
+  for (let n = s.page; n <= e.page; n++) {
+    const items = await getItems(n);
+    const hasText = items.map(i => i.str).join('').replace(/\s+/g, '').length >= 30;
+    paginas.push({ pagina: n, tipo: hasText ? 'texto' : 'escaneada' });
+  }
+  const isText = n => paginas.find(p => p.pagina === n)?.tipo === 'texto';
+
+  // marcações (crops em JPEG para o índice)
+  const out = [];
+  for (const a of marks.filter(m => m.type !== 'ink')) {
+    const c = hlById(a.color);
+    const b = annotBBox(a);
+    const m = { id: a.id, tipo: a.type === 'text' ? 'grifo' : 'marca-texto', cor: c.nome, significado: c.significado, duvida: !!a.doubt, pagina: a.page, y: Math.round(a.top), area: b.map(Math.round), criado_em: new Date(a.createdAt).toISOString() };
+    if (a.type === 'text' && a.text) m.texto = a.text;
+    else if (isText(a.page)) { const t = wordsUnder(await getItems(a.page), b); if (t) m.texto_sob_marca = t; }
+    if (!m.texto) m._img = await cropOf(a.page, b, pageAnnots(a.page), 20);
+    out.push(m);
+  }
+  for (const g of groupInk(marks.filter(a => a.type === 'ink'))) {
+    const bs = g.map(annotBBox);
+    const bb = [Math.min(...bs.map(b => b[0])), Math.min(...bs.map(b => b[1])), Math.max(...bs.map(b => b[2])), Math.max(...bs.map(b => b[3]))];
+    out.push({ id: g[0].id, ids: g.map(a => a.id), tipo: 'caneta', cores: [...new Set(g.map(a => penById(a.color).nome))], pagina: g[0].page, y: Math.round(bb[1]), area: bb.map(Math.round), classificar: 'referência | dúvida | reforço | reflexão', criado_em: new Date(Math.min(...g.map(a => a.createdAt))).toISOString(), _img: await cropOf(g[0].page, bb, pageAnnots(g[0].page), 34) });
+  }
+  out.sort((a, b) => posKey(a.pagina, a.y) - posKey(b.pagina, b.y));
+  out.forEach((m, i) => (m.n = i + 1));
+
+  const d = new Date(e.date);
+  const fileName = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}_${slug(doc.name).slice(0, 48)}_p${s.page}-${e.page}.pdf`;
   const manifest = {
-    app: 'pspp-leitor', versao_app: APP_VERSION,
+    app: 'pspp-leitor', versao_app: APP_VERSION, arquivo: fileName,
     documento: { nome: doc.name, grupo: doc.group || '', paginas: R.pages.length, id: doc.id },
     sessao: {
-      inicio: { pagina: s.page, y: s.y, marco: s.fromMarker ? new Date(s.date).toISOString() : null },
-      fim: { pagina: e.page, y: e.y, marco: new Date(e.date).toISOString() },
+      inicio: { pagina: s.page, y: Math.round(s.y), marco: s.fromMarker ? new Date(s.date).toISOString() : null },
+      fim: { pagina: e.page, y: Math.round(e.y), marco: new Date(e.date).toISOString() },
       gerado_em: new Date().toISOString()
     },
     legenda: {
       grifo_amarelo: 'marcação', grifo_laranja: 'mais importante', grifo_vermelho: 'extrema atenção', grifo_azul: 'significado a definir', grifo_verde: 'significado a definir',
       duvida: 'marcador ? — explicar', caneta: 'anotação à mão: referência a outro documento, dúvida, reforço ou reflexão',
-      unidades: 'pontos PDF, origem no canto superior esquerdo da página'
+      unidades: 'pontos PDF da página original, origem no canto superior esquerdo'
     },
-    paginas: [], marcacoes: []
+    paginas,
+    marcacoes: out.map(({ _img, ...m }) => m),
+    marcadores_de_pagina: (doc.bookmarks || []).filter(n => n >= s.page && n <= e.page)
   };
-  const textCache = new Map();
-  const getItems = async n => { if (!textCache.has(n)) textCache.set(n, await textItems(n)); return textCache.get(n); };
 
-  for (let n = s.page; n <= e.page; n++) {
-    const p = R.pages[n - 1];
-    const items = await getItems(n);
-    const hasText = items.map(i => i.str).join('').replace(/\s+/g, '').length >= 30;
-    const yMin = n === s.page ? s.y : 0;
-    const yMax = n === e.page ? e.y : p.h1;
-    const entry = { pagina: n, tipo: hasText ? 'texto' : 'imagem', recorte_y: [Math.round(yMin), Math.round(yMax)] };
-    if (hasText) {
-      const sel = items.filter(i => i.y > yMin + 1 && i.top < yMax);
-      const name = `texto/p-${pad(n, 3)}.txt`;
-      files[name] = [strToU8(joinItems(sel)), { level: 6 }];
-      entry.arquivo = name;
-    } else {
-      const name = `paginas/p-${pad(n, 3)}.jpg`;
-      files[name] = [await pageImage(n, yMin, yMax), { level: 0 }];
-      entry.arquivo = name;
-    }
-    manifest.paginas.push(entry);
-  }
-
-  const pageAnnots = n => R.annots.filter(a => a.page === n);
-  const inks = groupInk(marks.filter(a => a.type === 'ink'));
-  const out = [];
-  let k = 0;
-  for (const a of marks.filter(m => m.type !== 'ink')) {
-    const c = hlById(a.color);
-    const m = { id: a.id, tipo: a.type === 'text' ? 'grifo' : 'marca-texto', cor: c.nome, significado: c.significado, duvida: !!a.doubt, pagina: a.page, y: Math.round(a.top), criado_em: new Date(a.createdAt).toISOString() };
-    if (a.type === 'text' && a.text) {
-      m.texto = a.text;
-      const b = annotBBox(a);
-      const items = await getItems(a.page);
-      m.contexto = joinItems(items.filter(i => i.y > b[1] - 36 && i.top < b[3] + 36)).replace(/\n/g, ' ');
-    } else {
-      const name = `recortes/m-${pad(++k, 3)}.jpg`;
-      files[name] = [await cropOf(a.page, annotBBox(a), pageAnnots(a.page), 20), { level: 0 }];
-      m.recorte = name;
-      const b = annotBBox(a);
-      const items = await getItems(a.page);
-      const near = items.filter(i => i.y > b[1] - 6 && i.top < b[3] + 6 && i.x < b[2] && i.x + 2 > b[0] - 400);
-      if (near.length) m.texto_provavel = joinItems(near).replace(/\n/g, ' ');
-    }
-    out.push(m);
-  }
-  for (const g of inks) {
-    const bs = g.map(annotBBox);
-    const bb = [Math.min(...bs.map(b => b[0])), Math.min(...bs.map(b => b[1])), Math.max(...bs.map(b => b[2])), Math.max(...bs.map(b => b[3]))];
-    const name = `recortes/m-${pad(++k, 3)}.jpg`;
-    files[name] = [await cropOf(g[0].page, bb, pageAnnots(g[0].page), 34), { level: 0 }];
-    const cores = [...new Set(g.map(a => penById(a.color).nome))];
-    out.push({ id: g[0].id, ids: g.map(a => a.id), tipo: 'caneta', cores, pagina: g[0].page, y: Math.round(bb[1]), recorte: name, classificar: 'referência | dúvida | reforço | reflexão', criado_em: new Date(Math.min(...g.map(a => a.createdAt))).toISOString() });
-  }
-  out.sort((a, b) => posKey(a.pagina, a.y) - posKey(b.pagina, b.y));
-  manifest.marcacoes = out;
-  manifest.marcadores_de_pagina = (doc.bookmarks || []).filter(n => n >= s.page && n <= e.page);
-
-  files['manifesto.json'] = [strToU8(JSON.stringify(manifest, null, 2)), { level: 6 }];
-  files['LEIAME.md'] = [strToU8(readme(manifest)), { level: 6 }];
-  const zip = zipSync(files);
-  const d = new Date(e.date);
-  const fileName = `PSPP_${slug(doc.name)}_p${pad(s.page, 3)}-${pad(e.page, 3)}_${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}.pdf`;
-  // O Android só compartilha alguns tipos de arquivo (PDF sim, ZIP não).
-  // O pacote vai como um PDF de capa com o .zip anexado dentro.
-  const pdfBytes = await wrapInPdf(zip, manifest, out);
+  const pdfBytes = await sessionPdf(s, e, manifest, out);
   const pkg = {
     id: uid(), docId: doc.id, docName: doc.name, createdAt: Date.now(), fileName,
     start: s.page, end: e.page, pagesCount: e.page - s.page + 1,
-    imgPages: manifest.paginas.filter(p => p.tipo === 'imagem').length,
-    marksCount: out.length, size: pdfBytes.byteLength, blob: new Blob([pdfBytes], { type: 'application/pdf' }), status: 'fila'
+    imgPages: paginas.filter(p => p.tipo === 'escaneada').length,
+    marksCount: out.length, size: pdfBytes.byteLength, blob: new Blob([pdfBytes], { type: 'application/pdf' }), status: 'fila', format: 2
   };
   await db.put('packages', pkg);
-  // fecha a sessão
   for (const a of marks) { a.packaged = true; a.packageId = pkg.id; await db.put('annots', a); }
   e.done = true; e.packageId = pkg.id;
   await persistDoc();
@@ -283,57 +279,183 @@ async function buildPackage(s, e, marks) {
   return pkg;
 }
 
-const latin = t => String(t).replace(/[→]/g, '->').replace(/[“”]/g, '"').replace(/[‘’]/g, "'").replace(/[—–]/g, '-').replace(/[^\x20-\x7E\xA0-\xFF]/g, '?');
-async function wrapInPdf(zip, m, marks) {
+const latin = t => String(t).replace(/[→]/g, '->').replace(/[≈]/g, '~').replace(/[^\x20-\x7E\xA0-\xFF–—‘’“”•…€›‹]/g, '?');
+const NAVY = rgb(0.08, 0.15, 0.23), GRAY = rgb(0.38, 0.42, 0.46), TEAL = rgb(0.04, 0.43, 0.47);
+
+async function sessionPdf(s, e, m, marks) {
   const pdf = await PDFDocument.create();
-  pdf.setTitle(latin('Pacote de sessão - ' + m.documento.nome));
-  pdf.setProducer('Leitor PSPP 2027');
+  pdf.setTitle(latin(`Sessão ${m.documento.nome} p. ${s.page}-${e.page}`));
+  pdf.setSubject('Pacote de sessão do Leitor PSPP 2027');
+  pdf.setProducer('Leitor PSPP 2027 v' + APP_VERSION);
   const f = await pdf.embedFont(StandardFonts.Helvetica), fb = await pdf.embedFont(StandardFonts.HelveticaBold);
-  const page = pdf.addPage([595, 842]);
-  let y = 780;
-  const line = (t, size = 11, font = f, color = rgb(0.08, 0.13, 0.17)) => { page.drawText(latin(t), { x: 56, y, size, font, color, maxWidth: 480 }); y -= size + 9; };
-  line('Pacote de sessão', 22, fb); y -= 6;
-  line(m.documento.nome, 14, fb);
-  if (m.documento.grupo) line('Grupo: ' + m.documento.grupo);
-  line('Trecho: p. ' + m.sessao.inicio.pagina + ' até p. ' + m.sessao.fim.pagina);
-  line('Gerado em: ' + fmtDate(Date.parse(m.sessao.gerado_em), true));
+
+  // ---------- layout simples com quebra de página ----------
+  const W = 595, H = 842, M = 48, CW = W - 2 * M;
+  let page, y;
+  const newPage = () => { page = pdf.addPage([W, H]); y = H - M; };
+  const ensure = need => { if (y - need < M) newPage(); };
+  const wrap = (t, font, size, maxW) => {
+    const out = [];
+    for (const para of latin(t).split('\n')) {
+      let cur = '';
+      for (let w of para.split(/\s+/)) {
+        while (font.widthOfTextAtSize(w, size) > maxW) { // palavra maior que a linha
+          let k = w.length; while (k > 1 && font.widthOfTextAtSize(w.slice(0, k), size) > maxW) k--;
+          if (cur) { out.push(cur); cur = ''; } out.push(w.slice(0, k)); w = w.slice(k);
+        }
+        const tryS = cur ? cur + ' ' + w : w;
+        if (font.widthOfTextAtSize(tryS, size) > maxW && cur) { out.push(cur); cur = w; } else cur = tryS;
+      }
+      out.push(cur);
+    }
+    return out;
+  };
+  const text = (t, { size = 10.5, font = f, color = NAVY, x = M, maxW = CW, gap = 4 } = {}) => {
+    for (const ln of wrap(t, font, size, maxW)) {
+      ensure(size + gap);
+      page.drawText(ln, { x, y: y - size, size, font, color });
+      y -= size + gap;
+    }
+  };
+
+  // ---------- 1. capa ----------
+  newPage();
+  text('PACOTE DE SESSÃO · LEITOR PSPP 2027', { size: 9, font: fb, color: TEAL });
+  y -= 6;
+  text(m.documento.nome, { size: 20, font: fb, gap: 6 });
+  if (m.documento.grupo) text(m.documento.grupo, { size: 11, color: GRAY });
   y -= 8;
   const c = k => marks.filter(k).length;
-  line('Marcações: ' + marks.length, 12, fb);
-  line('Amarelo (marcação): ' + c(x => x.cor === 'amarelo') + '   Laranja (mais importante): ' + c(x => x.cor === 'laranja') + '   Vermelho (atenção): ' + c(x => x.cor === 'vermelho'));
-  line('Azul: ' + c(x => x.cor === 'azul' && x.tipo !== 'caneta') + '   Verde: ' + c(x => x.cor === 'verde' && x.tipo !== 'caneta'));
-  line('Dúvidas: ' + c(x => x.duvida) + '   Anotações à mão: ' + c(x => x.tipo === 'caneta'));
-  line('Páginas com texto: ' + m.paginas.filter(p => p.tipo === 'texto').length + '   Páginas escaneadas: ' + m.paginas.filter(p => p.tipo === 'imagem').length);
-  y -= 14;
-  line('O conteúdo completo está ANEXADO a este PDF (pacote.zip).', 11, fb, rgb(0.04, 0.43, 0.47));
-  line('Salve em Drive > PSPP2027 > _entrada e diga "processa" no Projeto PSPP 2027.', 10, f, rgb(0.36, 0.4, 0.44));
-  await pdf.attach(zip, 'pacote.zip', { mimeType: 'application/zip', description: 'Pacote de sessão do Leitor PSPP 2027', creationDate: new Date(), modificationDate: new Date() });
-  return pdf.save();
-}
+  const rows = [
+    ['Trecho estudado', `p. ${s.page} até p. ${e.page} (${e.page - s.page + 1} páginas, todas incluídas neste PDF)`],
+    ['Início', m.sessao.inicio.marco ? 'marco de ' + fmtDate(Date.parse(m.sessao.inicio.marco), true) : 'início do documento'],
+    ['Fim', 'marco de ' + fmtDate(Date.parse(m.sessao.fim.marco), true)],
+    ['Páginas', `${m.paginas.filter(p => p.tipo === 'texto').length} com texto · ${m.paginas.filter(p => p.tipo === 'escaneada').length} escaneadas`],
+    ['Marcações', `${marks.length} no total · ${c(x => x.duvida)} dúvidas · ${c(x => x.tipo === 'caneta')} anotações à mão`],
+    ['Arquivo', m.arquivo]
+  ];
+  for (const [k, v] of rows) {
+    ensure(16);
+    page.drawText(latin(k), { x: M, y: y - 10.5, size: 10.5, font: fb, color: GRAY });
+    const yy = y; text(v, { x: M + 110, maxW: CW - 110 }); if (y > yy - 15) y = yy - 15;
+  }
+  y -= 10;
+  text('Legenda de cores', { size: 12, font: fb, gap: 8 });
+  for (const col of HL) {
+    const n = c(x => x.cor === col.nome && x.tipo !== 'caneta');
+    ensure(18);
+    page.drawRectangle({ x: M, y: y - 12, width: 26, height: 12, color: rgb(...hexToRgb01(col.hex)) });
+    page.drawText(latin(`${col.nome} — ${col.significado.replace(col.nome + ' ', '')}: ${n}`), { x: M + 36, y: y - 10.5, size: 10.5, font: f, color: NAVY });
+    y -= 18;
+  }
+  y -= 10;
+  text('Como este PDF está organizado', { size: 12, font: fb, gap: 8 });
+  text('1. Esta capa.  2. Índice das marcações, na ordem de leitura, com o trecho exato (grifo), o texto sob o marca-texto ou o recorte da página.  3. As páginas originais do trecho, com o texto do documento e as marcações gravadas no lugar. O que fica fora da sessão aparece em cinza, com linhas de início e fim.', { color: GRAY });
+  y -= 6;
+  text('Processar TODO o trecho, não só o marcado; as cores definem prioridade e ênfase. Os dados estruturados estão anexados (sessao.json).', { color: GRAY });
+  y -= 10;
+  text('Salvar em Drive › PSPP2027 › _entrada e dizer "processa" no Projeto PSPP 2027.', { font: fb, color: TEAL });
 
-function readme(m) {
-  return `# Pacote de sessão — ${m.documento.nome}
+  // ---------- 2. índice ----------
+  newPage();
+  text('Índice das marcações', { size: 16, font: fb, gap: 10 });
+  if (!marks.length) text('Nenhuma marcação neste trecho. O conteúdo completo está nas páginas a seguir.', { color: GRAY });
+  for (const mk of marks) {
+    const img = mk._img ? await pdf.embedJpg(mk._img) : null;
+    let iw = 0, ih = 0;
+    if (img) { const k = Math.min((CW - 20) / img.width, 150 / img.height, 0.5); iw = img.width * k; ih = img.height * k; }
+    ensure(40 + Math.min(ih, 150));
+    y -= 6;
+    page.drawLine({ start: { x: M, y }, end: { x: W - M, y }, thickness: 0.5, color: rgb(0.85, 0.84, 0.8) });
+    y -= 8;
+    const sw = mk.tipo === 'caneta' ? penById(PENS.find(p => p.nome === mk.cores[0])?.id).hex : HL.find(h => h.nome === mk.cor)?.hex || '#FFEF2E';
+    page.drawRectangle({ x: M, y: y - 11, width: 8, height: 11, color: rgb(...hexToRgb01(sw)) });
+    const head = `#${mk.n} · p. ${mk.pagina} · ` + (mk.tipo === 'caneta' ? `Caneta (${mk.cores.join(', ')}) — anotação à mão` : `${mk.tipo === 'grifo' ? 'Grifo' : 'Marca-texto'} ${mk.cor} — ${mk.significado}`) + (mk.duvida ? '   [?] DÚVIDA' : '');
+    text(head, { x: M + 14, maxW: CW - 14, font: fb, size: 10 });
+    if (mk.texto) text('“' + mk.texto + '”', { x: M + 14, maxW: CW - 14 });
+    if (mk.texto_sob_marca) text('Texto sob o marca-texto (aproximado): “' + mk.texto_sob_marca + '”', { x: M + 14, maxW: CW - 14 });
+    if (img) {
+      y -= 4;
+      ensure(ih + 4);
+      page.drawImage(img, { x: M + 14, y: y - ih, width: iw, height: ih });
+      page.drawRectangle({ x: M + 14, y: y - ih, width: iw, height: ih, borderColor: rgb(0.8, 0.8, 0.8), borderWidth: 0.5 });
+      y -= ih + 4;
+    }
+  }
 
-Gerado pelo Leitor PSPP 2027 em ${m.sessao.gerado_em}.
+  // ---------- 3. páginas originais ----------
+  const pdfIdx = new Map();
+  const nums = []; for (let n = s.page; n <= e.page; n++) nums.push(n);
+  let copied = null;
+  try {
+    const file = await db.get('files', R.doc.id);
+    const src = await PDFDocument.load(new Uint8Array(await file.blob.arrayBuffer()), { ignoreEncryption: true, updateMetadata: false });
+    copied = await pdf.copyPages(src, nums.map(n => n - 1));
+  } catch (err) { console.warn('cópia das páginas falhou, usando imagens', err); }
 
-- Trecho: da p. ${m.sessao.inicio.pagina} à p. ${m.sessao.fim.pagina} (entre os marcos de sessão).
-- \`texto/\`: texto integral do trecho, por página (PDF com texto reconhecido).
-- \`paginas/\`: imagens do trecho, por página (PDF escaneado) — transcrever.
-- \`recortes/\`: recortes das marcações livres e das anotações à mão.
-- \`manifesto.json\`: lista de marcações com cor, significado, dúvida, página, trecho exato e contexto.
+  const all = R.annots.filter(a => a.page >= s.page && a.page <= e.page);
+  for (let i = 0; i < nums.length; i++) {
+    const n = nums[i];
+    const vp = R.pages[n - 1].page.getViewport({ scale: 1 });
+    const { w1, h1 } = R.pages[n - 1];
+    let pg;
+    if (copied) {
+      pg = pdf.addPage(copied[i]);
+      const P = (x, yy) => vp.convertToPdfPoint(x, yy);
+      for (const a of all.filter(a => a.page === n)) {
+        try { pg.node.addAnnot(a.type === 'text' ? highlightAnnot(pdf.context, a, P) : inkAnnot(pdf.context, a, P)); } catch (err) { console.warn(err); }
+      }
+      // faixa fora da sessão + linhas de início/fim (coordenadas da tela → PDF)
+      const box = (x0, y0, x1, y1) => { const q = [P(x0, y0), P(x1, y0), P(x0, y1), P(x1, y1)]; const xs = q.map(p => p[0]), ys = q.map(p => p[1]); return { x: Math.min(...xs), y: Math.min(...ys), width: Math.max(...xs) - Math.min(...xs), height: Math.max(...ys) - Math.min(...ys) }; };
+      const shade = (y0, y1) => y1 - y0 > 1 && pg.drawRectangle({ ...box(0, y0, w1, y1), color: rgb(0.5, 0.5, 0.5), opacity: 0.35 });
+      const mark = (yy, label) => { pg.drawRectangle({ ...box(0, yy - 1, w1, yy + 1), color: TEAL }); const t = latin(label), tw = fb.widthOfTextAtSize(t, 8); pg.drawRectangle({ ...box(w1 - tw - 14, yy + 1, w1, yy + 13), color: TEAL }); const p = P(w1 - tw - 9, yy + 10); pg.drawText(t, { x: p[0], y: p[1], size: 8, font: fb, color: rgb(1, 1, 1) }); };
+      if (n === s.page && s.y > 1) { shade(0, s.y); mark(s.y, 'INÍCIO DA SESSÃO'); }
+      if (n === e.page) { shade(e.y, h1); mark(e.y, 'FIM DA SESSÃO · ' + fmtDate(e.date, true)); }
+    } else {
+      // reserva: página renderizada com as marcações (sem texto selecionável)
+      const scale = Math.min(2, 1400 / w1);
+      const cv = document.createElement('canvas');
+      const src = await pageCanvas(n, scale);
+      cv.width = src.width; cv.height = src.height;
+      const cx = cv.getContext('2d'); cx.drawImage(src, 0, 0);
+      paintAnnots(cx, all.filter(a => a.page === n), scale);
+      const img = await pdf.embedJpg(await toJpeg(cv, 0.7));
+      pg = pdf.addPage([w1, h1]);
+      pg.drawImage(img, { x: 0, y: 0, width: w1, height: h1 });
+    }
+    // rodapé com a página original
+    pg.drawText(latin(`p. ${n} do original`), { x: 8, y: 6, size: 7, font: f, color: GRAY });
+    pdfIdx.set(n, pdf.getPageCount());
+  }
+  m.paginas.forEach(p => (p.pagina_neste_pdf = pdfIdx.get(p.pagina)));
+  m.paginas_copiadas_do_original = !!copied;
 
-Legenda: amarelo = marcação · laranja = mais importante · vermelho = extrema atenção · ? = dúvida.
-Processar TODO o trecho, não só o marcado; as marcações definem prioridade e ênfase.
-`;
+  const json = new TextEncoder().encode(JSON.stringify(m, null, 2));
+  await pdf.attach(json, 'sessao.json', { mimeType: 'application/json', description: 'Dados da sessão (marcações, páginas, legenda)', creationDate: new Date(), modificationDate: new Date() });
+  return pdf.save({ useObjectStreams: false });
 }
 
 /* ===================== exportar ===================== */
+// O Android só abre o menu Compartilhar logo após um toque. Montar o pacote leva
+// alguns segundos e o toque "expira" — por isso o app baixava o arquivo.
+// Agora o pacote pronto pede um segundo toque, que abre o Compartilhar na hora.
+async function offerSend(pkg) {
+  const dlg = $('#dlg-send');
+  $('#send-name').textContent = pkg.fileName;
+  $('#send-meta').textContent = `${pkg.pagesCount} páginas · ${pkg.marksCount} marcações · ${fmtSize(pkg.size)}`;
+  dlg.returnValue = '';
+  dlg.showModal();
+  const v = await new Promise(res => dlg.addEventListener('close', () => res(dlg.returnValue), { once: true }));
+  if (v === 'send') await exportPackages([pkg]);
+  else { toast('Pacote na fila. Envie depois pela biblioteca.'); document.dispatchEvent(new CustomEvent('packages-changed')); }
+}
+
 export async function exportPackages(pkgs) {
   if (!pkgs.length) { toast('Nenhum pacote pendente.'); return; }
   const files = pkgs.map(p => new File([p.blob], p.fileName, { type: p.fileName.endsWith('.zip') ? 'application/zip' : 'application/pdf' }));
   const r = await shareFiles(files, 'Pacotes PSPP 2027');
   if (r === 'aborted') { toast('Exportação cancelada. Os pacotes continuam na fila.'); return; }
   for (const p of pkgs) { p.status = 'enviado'; p.sentAt = Date.now(); await db.put('packages', p); }
-  toast(r === 'shared' ? 'Enviado. Escolha Drive › PSPP2027 › _entrada.' : 'Pacote baixado.');
+  toast(r === 'shared' ? 'Enviado. No Drive, confira a pasta PSPP2027 › _entrada.' : 'Não abriu o Compartilhar: arquivo baixado como ' + pkgs.map(p => p.fileName).join(', '), 6000);
   document.dispatchEvent(new CustomEvent('packages-changed'));
 }
