@@ -1,5 +1,5 @@
 // gerado por build-sw.py
-const VERSION = '391a13c956';
+const VERSION = '0769ed0d0c';
 const CACHE = 'pspp-' + VERSION;
 const RUNTIME = 'pspp-runtime';
 const PRECACHE = [

@@ -886,36 +886,9 @@ function trySelect(p, tap) {
   if (a.type === 'ink') {
     const g = groupInk(R.annots.filter(q => q.type === 'ink' && q.page === p.n)).find(gr => gr.some(q => q.id === a.id));
     if (g) ids = g.map(q => q.id);
-  } else ids = hlGroup(p, a).map(q => q.id);
+  }   // grifo e marca-texto: só o pedaço tocado; vizinhos encostados não entram
   showSelection(ids, p);
   return true;
-}
-// grifo e marca-texto: pedaços da mesma cor que se tocam são selecionados juntos,
-// porque na tela parecem um grifo só
-function hlBoxes(a) {
-  if (a.type === 'text') return a.rects;
-  const w = a.width / 2;
-  return densify(a.points, Math.max(2, w)).map(q => [q[0] - w, q[1] - w, q[0] + w, q[1] + w]);
-}
-function hlGroup(p, a) {
-  const tol = 1.5, GAP_X = 12;
-  const pool = R.annots.filter(q => q.page === p.n && q.type !== 'ink' && q.color === a.color).map(q => ({ q, bx: hlBoxes(q), bb: annotBBox(q) }));
-  const touch = (m, n) => {
-    if (m.bb[0] > n.bb[2] + GAP_X || n.bb[0] > m.bb[2] + GAP_X || m.bb[1] > n.bb[3] + tol || n.bb[1] > m.bb[3] + tol) return false;
-    // na mesma linha aceita um vão curto (a caneta anda um pouco enquanto está no ar)
-    return m.bx.some(r => n.bx.some(t => {
-      const vo = Math.min(r[3], t[3]) - Math.max(r[1], t[1]);
-      const gx = vo > 0.5 * Math.min(r[3] - r[1], t[3] - t[1]) ? GAP_X : tol;
-      return r[0] <= t[2] + gx && t[0] <= r[2] + gx && r[1] <= t[3] + tol && t[1] <= r[3] + tol;
-    }));
-  };
-  const seed = pool.find(m => m.q.id === a.id);
-  if (!seed) return [a];
-  const group = [seed], rest = pool.filter(m => m !== seed);
-  for (let i = 0; i < group.length; i++) {
-    for (let j = rest.length - 1; j >= 0; j--) if (touch(group[i], rest[j])) group.push(...rest.splice(j, 1));
-  }
-  return group.map(m => m.q);
 }
 export function clearSelection() {
   sel = null;
@@ -929,7 +902,7 @@ function unionBB(items) {
   const bs = items.map(annotBBox);
   return [Math.min(...bs.map(b => b[0])), Math.min(...bs.map(b => b[1])), Math.max(...bs.map(b => b[2])), Math.max(...bs.map(b => b[3]))];
 }
-// alças: grifo de texto (início/fim) ou marca-texto reto (2 pontas)
+// alças: grifo de texto (início/fim) ou marca-texto livre (2 pontas)
 function handlesOf(items) {
   if (items.length !== 1) return [];
   const a = items[0];
@@ -937,7 +910,7 @@ function handlesOf(items) {
     const f = a.rects[0], l = a.rects[a.rects.length - 1];
     return [{ id: 'start', x: f[0], y: f[3] + 5, top: f[1], bot: f[3] }, { id: 'end', x: l[2], y: l[3] + 5, top: l[1], bot: l[3] }];
   }
-  if (a.type === 'free' && a.points.length === 2) return [{ id: 'p0', x: a.points[0][0], y: a.points[0][1] }, { id: 'p1', x: a.points[1][0], y: a.points[1][1] }];
+  if (a.type === 'free' && a.points.length >= 2) { const z = a.points[a.points.length - 1]; return [{ id: 'p0', x: a.points[0][0], y: a.points[0][1] }, { id: 'p1', x: z[0], y: z[1] }]; }
   return [];
 }
 function hitHandle(pt) {
@@ -1026,12 +999,46 @@ function dragHandle(a, pt, e) {
     if (!rects.length) return;
     const fit = refineRects(a.p, rects);
     it.rects = fit; it.text = rangeText(c1, c2); it.top = Math.min(...fit.map(r => r[1]));
+  } else if (old.points.length > 2) {
+    it.points = stretchFree(old.points, a.which, pt);
+    it.top = Math.min(...it.points.map(q => q[1])) - it.width / 2;
   } else {
     const i = a.which === 'p0' ? 0 : 1, o = old.points[1 - i];
     it.points[i] = [Math.round(pt[0] * 10) / 10, Math.abs(pt[1] - o[1]) < 14 ? o[1] : Math.round(pt[1] * 10) / 10];
     it.top = Math.min(...it.points.map(q => q[1])) - it.width / 2;
   }
   drawOverlay(a.p); drawSelBox(a.p);
+}
+// marca-texto à mão livre: o traço feito fica como está. Puxar a ponta para fora
+// acrescenta um trecho reto até a alça; puxar para dentro corta a ponta.
+function stretchFree(orig, which, pt) {
+  const P = which === 'p0' ? orig.slice().reverse() : orig.slice();   // ponta móvel no fim
+  const r = q => [Math.round(q[0] * 10) / 10, Math.round(q[1] * 10) / 10];
+  let best = Infinity, k = 1, t = 1;
+  for (let i = 1; i < P.length; i++) {
+    const [ax, ay] = P[i - 1], [bx, by] = P[i];
+    const dx = bx - ax, dy = by - ay, L = dx * dx + dy * dy;
+    const u = L ? Math.max(0, Math.min(1, ((pt[0] - ax) * dx + (pt[1] - ay) * dy) / L)) : 0;
+    const d = Math.hypot(pt[0] - (ax + u * dx), pt[1] - (ay + u * dy));
+    if (d <= best) { best = d; k = i; t = u; }
+  }
+  let out;
+  if (k === P.length - 1 && t >= 0.999) {
+    // para fora: trecho reto; perto da altura da ponta, fica na horizontal
+    const z = P[P.length - 1];
+    const q = [pt[0], Math.abs(pt[1] - z[1]) < 14 ? z[1] : pt[1]];
+    out = Math.hypot(q[0] - z[0], q[1] - z[1]) < 1 ? P : [...P, q];
+  } else {
+    // para dentro: corta no ponto do traço mais perto da alça
+    const [ax, ay] = P[k - 1], [bx, by] = P[k];
+    const cut = [ax + t * (bx - ax), ay + t * (by - ay)];
+    out = [...P.slice(0, k), cut];
+    let len = 0;
+    for (let i = 1; i < out.length; i++) len += Math.hypot(out[i][0] - out[i - 1][0], out[i][1] - out[i - 1][1]);
+    if (len < 4) return orig.map(r);   // não deixa sumir
+  }
+  out = out.map(r);
+  return which === 'p0' ? out.reverse() : out;
 }
 function dragMove(a, pt) {
   const dx = pt[0] - a.from[0], dy = pt[1] - a.from[1];
